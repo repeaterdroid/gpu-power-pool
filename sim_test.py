@@ -388,7 +388,7 @@ case("telemetry.json tracks surplus Joules, clean efficiency, history, and reset
      and len(snap["tm"]["history"]["ts"]) >= 5 and s2["surplus_joules"] == 0 and s2["episodes"] == 0,
      f"J={s1['surplus_joules']} eff={s1['clean_efficiency_pct']}% -> after reset J={s2['surplus_joules']}")
 
-# 19. 0-145 W proportional lending at BASE_W=160, MAX_W=240: partial-load cards lend unused headroom,
+# 19. Default LEND_BELOW_W = BASE_W - 15 at BASE_W=160 (145 W), MAX_W=240: partial-load cards lend unused headroom,
 #     and a single lender spiking to 155 W reclaims 160 W while remaining lenders keep boosting S0
 os.environ["BASE_W"] = "160"
 os.environ["MAX_W"] = "240"
@@ -400,10 +400,27 @@ sim.at(25, lambda s: snap.update(p2=s.lim()))
 run(sim)
 del os.environ["BASE_W"]
 del os.environ["MAX_W"]
-case("0-145 W proportional lending (BASE=160): latches 100/125/140/155 -> 190 W and reclaims cleanly",
+case("proportional lending at BASE=160 (default BASE-15=145 W): latches 100/125/140/155 -> 190 W and reclaims",
      snap["p1"] == [190, 190, 100, 125, 140, 155, 190, 190]
      and snap["p2"] == [175, 175, 100, 175, 140, 160, 175, 175] and sim.max_sum <= 1280,
      f"{snap['p1']} -> {snap['p2']} max_sum={sim.max_sum}")
+
+# 20. LEND_BELOW_W tracks BASE_W - 15 dynamically (165 W at BASE_W=180) and stays decoupled from RELEASE_W
+os.environ["BASE_W"] = "180"
+os.environ["MAX_W"] = "240"
+os.environ["RELEASE_W"] = "10"
+sim = Sim(base=180.0, t_end=14)
+rdir20 = os.path.dirname(sim.state_file)
+sim.load = lambda t, i: (250.0 if i in S0 else 162.0) if t >= 2 else 45.0
+sim.at(11, lambda s: snap.update(p20=s.lim(), tm20=json.loads(open(os.path.join(rdir20, "telemetry.json")).read())))
+run(sim)
+del os.environ["BASE_W"]
+del os.environ["MAX_W"]
+del os.environ["RELEASE_W"]
+case("LEND_BELOW_W defaults dynamically to BASE_W - 15 (165 W at BASE=180, independent of RELEASE_W)",
+     snap["tm20"]["config"]["lend_below_w"] == 165.0
+     and snap["p20"] == [185, 185, 175, 175, 175, 175, 185, 185] and sim.max_sum <= 1440,
+     f"lend_below_w={snap['tm20']['config']['lend_below_w']} lim={snap['p20']}")
 
 print(f"{sum(results)} of {len(results)} passed")
 sys.exit(0 if all(results) else 1)

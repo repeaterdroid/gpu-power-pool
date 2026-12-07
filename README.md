@@ -28,7 +28,7 @@ above ~37 W.)
 ## What it does
 
 Every card keeps its base limit (`BASE_W`) until some card is held back by that limit while other cards draw
-less (`<= BASE_W - RELEASE_W`, i.e., **0–145 W** at `BASE_W=160`). Then those under-utilized cards lend their
+less (`<= LEND_BELOW_W`, defaulting to `BASE_W - 15`). Then those under-utilized cards lend their
 unused headroom down to `max(MIN_W, ceil_step(draw + LEND_HEADROOM_W))` (e.g., an idle card at `75 W` drops
 all the way to `MIN_W=100 W`, while a partially-loaded card at `130 W` drops to `140 W`, lending `20 W` without
 throttling itself), and what that frees is shared equally by the cards that are held back, up to `MAX_W`
@@ -45,7 +45,7 @@ Limits are written only when a card changes role, so a steady load causes no wri
   throttled its clocks over at least half of that 0.3 s window while drawing within 15 W of its limit (preventing
   a power-capped `TP=4` rank from straggling at base while its peers boost). It lets go when its mean over
   1.15 s has fallen 15 W under the base limit, or core/HBM temperature reaches `HOT_C` (85 °C) / `HOT_MEM_C` (90 °C).
-- **lend**: any card drawing at or below `LEND_BELOW_W` (`0–145 W` at `BASE_W=160`) for 2.5 s while another card
+- **lend**: any card drawing at or below `LEND_BELOW_W` (default `BASE_W - 15`) for 2.5 s while another card
   was held back latches a proportional lowered limit at `max(MIN_W, ceil_step(draw + 10 W))` so it lends unused
   headroom without throttling itself. It takes its power back when that lowered limit holds it back
   (draw/`SwPowerCap` at its lowered limit for 1.15 s, or a mean within 5 W of it since it started lending,
@@ -105,7 +105,7 @@ sudo rm /run/gpu-power-pool.pause
 sudo systemctl disable --now gpu-power-pool    # off
 /opt/gpu-telemetry/venv/bin/python -I /usr/local/sbin/gpu-power-pool --selftest   # the rule, no GPU access
 sudo /opt/gpu-telemetry/venv/bin/python -I /usr/local/sbin/gpu-power-pool --once  # one reading, changes nothing
-python3 sim_test.py [path to the daemon]       # the whole daemon against simulated cards (28 cases)
+python3 sim_test.py [path to the daemon]       # the whole daemon against simulated cards (29 cases)
 ```
 
 A tuning script that sets limits needs to do nothing: the daemon stands back. If the script must be sure
@@ -113,7 +113,7 @@ that not one of its writes is undone, `touch /run/gpu-power-pool.pause` and wait
 
 Settings (environment; `BASE_W` comes from `/etc/gpu-power-limit.conf`, the unit sets `MIN_W=100 MAX_W=180`,
 `/etc/gpu-power-pool.conf` can override; restart the service to apply): `BASE_W`, `MIN_W`, `MAX_W`, `AT_LIMIT_W` 5,
-`RELEASE_W` 15, `LEND_BELOW_W` `BASE_W - RELEASE_W` (`145` at `BASE_W=160`), `LEND_HEADROOM_W` 10, `MIN_SHARE_W` 5,
+`RELEASE_W` 15, `LEND_BELOW_W` (`BASE_W - 15`), `LEND_HEADROOM_W` 10, `MIN_SHARE_W` 5,
 `STEP_W` 5, `TICK_S` 0.1 (10 Hz), `IDLE_TICK_S` 0.2 (5 Hz), `CHECK_S` 0.25 (4 Hz), `AVG_S` 0.3,
 `SLOW_AVG_S` 1.15, `RECLAIM_S` 3.5, `ENGAGE_S` 2.5, `RELEND_S` 10, `HOT_C` 85, `HOT_MEM_C` 90. A value that is not a number, or
 a combination that cannot work, makes the daemon exit with code 2 and a message; the unit does not retry

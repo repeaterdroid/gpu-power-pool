@@ -13,7 +13,7 @@ Limits are written only when a card changes role, so a steady load causes no wri
           plus an equal share of what is lent. It gives the share back when its mean draw over SLOW_AVG_S has
           fallen RELEASE_W under BASE_W (or core/HBM temperature reaches HOT_C / HOT_MEM_C).
   lend    limit max(MIN_W, ceil_step(max(draw, slow) + LEND_HEADROOM_W)). A card starts lending once it
-          draws at or below LEND_BELOW_W (0-145 W at BASE_W=160) for ENGAGE_S while some card was held back,
+          draws at or below LEND_BELOW_W (default BASE_W - 15) for ENGAGE_S while some card was held back,
           leaving LEND_HEADROOM_W above its own draw so partially-loaded cards lend only unused headroom. It
           takes its power back when the lowered limit holds it back: its draw/SwPowerCap has stayed at its
           lowered limit for SLOW_AVG_S, or its mean draw since it started lending (over RECLAIM_S at most) has
@@ -59,7 +59,7 @@ MIN = int(round(_env("MIN_W", 100)))        # a lender's limit (the card's own m
 MAX = int(round(_env("MAX_W", 180)))        # a borrower's ceiling
 AT_LIMIT = _env("AT_LIMIT_W", 5)            # a card drawing within this of its limit is held back by it
 RELEASE = _env("RELEASE_W", 15)             # a borrower lets go once it draws this much under BASE_W
-LEND_BELOW = _env("LEND_BELOW_W", BASE - RELEASE)  # cards drawing at or below this (0-145 W at 160 W base) may lend
+LEND_BELOW = _env("LEND_BELOW_W", BASE - 15)  # cards drawing at or below this (default BASE_W - 15) may lend
 HEADROOM = _env("LEND_HEADROOM_W", 10)      # cushion left above a lender's draw when latching its lowered limit
 MIN_SHARE = _env("MIN_SHARE_W", 5)          # no transfer unless every borrower gains at least this (1 STEP_W)
 STEP = max(1, int(round(_env("STEP_W", 5))))  # a borrower's share is a multiple of this
