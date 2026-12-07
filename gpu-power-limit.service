@@ -1,0 +1,15 @@
+[Unit]
+Description=Set the NVIDIA GPU power limit (BASE_W in /etc/gpu-power-limit.conf)
+After=nvidia-persistenced.service systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# The value here is only the fallback for a missing file (without any limit the cards run at 250 W).
+Environment=BASE_W=160
+EnvironmentFile=-/etc/gpu-power-limit.conf
+ExecStart=/usr/bin/nvidia-smi -pm 1
+ExecStart=/usr/bin/nvidia-smi -pl ${BASE_W}
+
+[Install]
+WantedBy=multi-user.target

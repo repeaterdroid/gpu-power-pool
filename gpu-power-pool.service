@@ -1,0 +1,40 @@
+[Unit]
+Description=Share a fixed GPU power budget between the cards (quiet cards lend to capped cards)
+# Order only: the daemon checks the limits itself and stands back unless every card is at BASE_W.
+After=nvidia-persistenced.service gpu-power-limit.service 170tune-bootcheck.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# BASE_W is the per-card limit gpu-power-limit.service sets: both read it from /etc/gpu-power-limit.conf
+# (the value here is only the fallback for a missing file). The budget is cards x BASE_W.
+Environment=BASE_W=160 MIN_W=100 MAX_W=180
+EnvironmentFile=-/etc/gpu-power-limit.conf
+EnvironmentFile=-/etc/gpu-power-pool.conf
+ExecStart=/opt/gpu-telemetry/venv/bin/python -I /usr/local/sbin/gpu-power-pool
+# The limits it last set, so that a start after a kill can put them back.
+RuntimeDirectory=gpu-power-pool
+RuntimeDirectoryPreserve=yes
+Restart=on-failure
+RestartSec=10
+# Exit 2 = bad settings: do not loop on them.
+RestartPreventExitStatus=2
+# A wedged card can block an NVML call for seconds, and a reboot must not wait for that.
+TimeoutStopSec=15
+Nice=5
+# Needs /dev/nvidia*, so no PrivateDevices=, DevicePolicy=, DeviceAllow= or ProtectClock= here.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+IPAddressDeny=any
+
+[Install]
+WantedBy=multi-user.target

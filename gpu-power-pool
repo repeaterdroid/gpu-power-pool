@@ -1,0 +1,913 @@
+#!/usr/bin/env python3
+"""gpu-power-pool: share one fixed power budget between the cards.
+
+Every card keeps its base limit (BASE_W) until some card is held back by that limit while other cards draw
+far less than theirs. Then the quiet cards' limit goes down to MIN_W and what that frees is shared equally
+by the cards that are held back (never above MAX_W). The sum of the limits never passes cards x BASE_W:
+limits are lowered first and raised second.
+
+Limits are written only when a card changes role, so a steady load causes no writes at all:
+  base    limit BASE_W.
+  borrow  held back: its mean draw over AVG_S came within AT_LIMIT_W of BASE_W, or hardware SwPowerCap (0x4)
+          throttled it for at least half of AVG_S while drawing within RELEASE_W of BASE_W. Its limit is BASE_W
+          plus an equal share of what is lent. It gives the share back when its mean draw over SLOW_AVG_S has
+          fallen RELEASE_W under BASE_W (or core/HBM temperature reaches HOT_C / HOT_MEM_C).
+  lend    limit max(MIN_W, ceil_step(max(draw, slow) + LEND_HEADROOM_W)). A card starts lending once it
+          draws at or below LEND_BELOW_W (0-145 W at BASE_W=160) for ENGAGE_S while some card was held back,
+          leaving LEND_HEADROOM_W above its own draw so partially-loaded cards lend only unused headroom. It
+          takes its power back when the lowered limit holds it back: its draw/SwPowerCap has stayed at its
+          lowered limit for SLOW_AVG_S, or its mean draw since it started lending (over RECLAIM_S at most) has
+          reached that limit minus AT_LIMIT_W. Then it does not lend again for RELEND_S.
+Nothing moves unless every borrower would gain at least MIN_SHARE_W.
+
+Why: with pipeline stages (tp4pp2) a long prefill can load one stage's four cards to their cap while the
+other four idle at ~75 W. Measured 2026-11-26 on DeepSeek-V4.1 tp4pp2: 135 W each = 5,130 tok/s;
+170 W on the working stage with 100 W on the other (the same 1,080 W in total) = 6,930 tok/s.
+
+  gpu-power-pool              run (root; settings from the environment, see below)
+  gpu-power-pool --selftest   check the rule on the host, no GPU access
+  gpu-power-pool --once       print one reading, change nothing
+
+It stands back while anything else has changed a limit (a tuning script, nvidia-smi -pl): the cards it had
+changed itself go back to BASE_W, the others are left alone, and it resumes only when every card is at
+BASE_W again. On exit it puts its cards back to BASE_W; if it is killed first, the next start does that.
+Pause without stopping: touch /run/gpu-power-pool.pause (limits go back to BASE_W while the file exists).
+"""
+import collections
+import json
+import math
+import os
+import signal
+import sys
+import threading
+import time
+
+
+BAD_SETTINGS = []
+
+
+def _env(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        BAD_SETTINGS.append(f"{name}={os.environ[name]!r}")
+        return float(default)
+
+
+BASE = int(round(_env("BASE_W", 135)))      # every card's own limit, as gpu-power-limit.service sets it
+MIN = int(round(_env("MIN_W", 100)))        # a lender's limit (the card's own minimum is 100 W)
+MAX = int(round(_env("MAX_W", 180)))        # a borrower's ceiling
+AT_LIMIT = _env("AT_LIMIT_W", 5)            # a card drawing within this of its limit is held back by it
+RELEASE = _env("RELEASE_W", 15)             # a borrower lets go once it draws this much under BASE_W
+LEND_BELOW = _env("LEND_BELOW_W", BASE - RELEASE)  # cards drawing at or below this (0-145 W at 160 W base) may lend
+HEADROOM = _env("LEND_HEADROOM_W", 10)      # cushion left above a lender's draw when latching its lowered limit
+MIN_SHARE = _env("MIN_SHARE_W", 5)          # no transfer unless every borrower gains at least this (1 STEP_W)
+STEP = max(1, int(round(_env("STEP_W", 5))))  # a borrower's share is a multiple of this
+TICK = _env("TICK_S", 0.1)                  # 10 Hz active poll (matches GA100's 100 ms hardware PMU update period)
+IDLE_TICK = _env("IDLE_TICK_S", 0.2)        # 5 Hz idle poll while every card is quiet and at its base limit
+AVG_S = _env("AVG_S", 0.3)                  # "held back" is judged on the mean draw / SwPowerCap over this long
+SLOW_AVG_S = _env("SLOW_AVG_S", 1.15)       # a borrower lets go, and a lender qualifies/reclaims, on this mean
+RECLAIM_S = _env("RECLAIM_S", 3.5)          # a lender takes its power back on its mean over at most this long
+ENGAGE_S = _env("ENGAGE_S", 2.5)            # a card lends after being quiet this long beside a held-back card
+HELD_GAP_S = 1.0                            # a break this short in "held back" does not restart ENGAGE_S
+RELEND_S = _env("RELEND_S", 10.0)           # a lender that took its power back waits this long to lend again
+CHECK_S = _env("CHECK_S", 0.25)             # 4 Hz re-read of set limits and core/HBM temperatures
+HOT_C = _env("HOT_C", 85)                   # a card at or above this GPU core temperature does not borrow
+HOT_MEM_C = _env("HOT_MEM_C", 90)           # a card at or above this HBM temperature does not borrow
+SW_POWER_CAP = 0x4                          # nvmlClocksThrottleReasonSwPowerCap
+FI_MEM_TEMP = 82                            # NVML_FI_DEV_MEMORY_TEMP
+TELEM_S = 1.0                               # how often /run/gpu-power-pool/telemetry.json is refreshed
+HIST_STEP_S = 2.0                           # history bucket step in telemetry.json (450 pts = 15 min)
+HIST_POINTS = 450
+TOK_PER_JOULE_EST = 52.0                    # empirical prefill slope (~52 tok/s per surplus W, README.md)
+PAUSE_FILE = "/run/gpu-power-pool.pause"
+STATE_FILE = "/run/gpu-power-pool/limits"   # the limits this daemon last set, for the next start
+
+
+def check_settings():
+    if BAD_SETTINGS:
+        return "settings: not a number: " + ", ".join(BAD_SETTINGS)
+    if not MIN < BASE < MAX:
+        return f"settings: need MIN_W < BASE_W < MAX_W, got {MIN} / {BASE} / {MAX}"
+    if min(TICK, IDLE_TICK, AVG_S, SLOW_AVG_S, RECLAIM_S, CHECK_S) <= 0 or min(ENGAGE_S, RELEND_S) < 0:
+        return "settings: the times must be positive"
+    if not AVG_S <= SLOW_AVG_S <= RECLAIM_S:
+        return "settings: need AVG_S <= SLOW_AVG_S <= RECLAIM_S"
+    if (AT_LIMIT < 0 or RELEASE <= AT_LIMIT or HEADROOM <= AT_LIMIT
+            or LEND_BELOW > BASE - STEP or LEND_BELOW + HEADROOM > BASE - STEP + 1e-6 or MIN_SHARE <= 0):
+        return ("settings: need RELEASE_W > AT_LIMIT_W >= 0, LEND_HEADROOM_W > AT_LIMIT_W, "
+                "LEND_BELOW_W + LEND_HEADROOM_W <= BASE_W - STEP_W, MIN_SHARE_W > 0")
+    return None
+
+
+def _lend_cap(d_fast, d_slow):
+    """Latched lender limit leaving LEND_HEADROOM_W above current draw, rounded up to STEP_W."""
+    raw = int(math.ceil((max(d_fast, d_slow) + HEADROOM) / STEP)) * STEP
+    return max(MIN, min(BASE - STEP, raw))
+
+
+class Pool:
+    """The rule, without any GPU access: step() takes one reading and returns the limits to set."""
+
+    def __init__(self, n):
+        self.n = n
+        self.role = ["base"] * n
+        self.lend_limit = [BASE] * n    # latched limit per card (MIN .. BASE - STEP while lending)
+        self.share = 0                  # what every borrower has on top of BASE right now
+        self.lend_since = [0.0] * n     # when each lending card started
+        self.last_under = [0.0] * n     # when its draw was last clearly under its lowered limit
+        self.no_lend_until = [0.0] * n
+        self.quiet_since = [None] * n   # since when each card could lend to a card that is held back
+        self.held_last = -1e9           # when a card was last seen held back
+
+    def reclaim_span(self, i, now):
+        """The stretch a lender's "long" mean is to be taken over: since it started lending, RECLAIM_S at most."""
+        return max(TICK, min(RECLAIM_S, now - self.lend_since[i]))
+
+    def step(self, now, draw, slow, long, hot, capped=None):
+        """draw / slow = each card's mean draw over AVG_S / SLOW_AVG_S in watts; long = its mean over
+        reclaim_span() (only read for cards that lend); hot = cards that may not borrow; capped = cards
+        whose clocks were throttled by hardware SwPowerCap over AVG_S.
+        Returns one whole-watt limit per card; their sum is at most cards x BASE."""
+        n, role = self.n, self.role
+        if capped is None:
+            capped = [False] * n
+        full = MAX - BASE
+
+        def at_borrow_cap(i, lim):
+            return draw[i] >= lim - AT_LIMIT or (capped[i] and draw[i] >= lim - RELEASE)
+
+        def at_lend_cap(i, llim):
+            return draw[i] >= llim - AT_LIMIT or (capped[i] and draw[i] >= llim - HEADROOM + 1.0)
+
+        for i in range(n):
+            if role[i] == "lend":
+                llim = self.lend_limit[i]
+                if not at_lend_cap(i, llim):
+                    self.last_under[i] = now
+                pinned = now - max(self.last_under[i], self.lend_since[i]) >= SLOW_AVG_S
+                if pinned or (now - self.lend_since[i] >= SLOW_AVG_S and long[i] >= llim - AT_LIMIT):
+                    role[i] = "base"                    # the lowered limit is holding it back
+                    self.lend_limit[i] = BASE
+                    self.no_lend_until[i] = now + RELEND_S
+            elif role[i] == "borrow" and (hot[i] or slow[i] < BASE - RELEASE):
+                role[i] = "base"                        # it no longer uses more than its base limit
+        held = False
+        for i in range(n):
+            if role[i] == "base" and not hot[i] and at_borrow_cap(i, BASE):
+                role[i] = "borrow"
+                held = True
+            elif role[i] == "borrow" and at_borrow_cap(i, BASE + self.share):
+                held = True
+        if held:
+            self.held_last = now
+        for i in range(n):                              # how long has each card been quiet beside a held-back one
+            if (role[i] == "base" and draw[i] <= LEND_BELOW and slow[i] <= LEND_BELOW
+                    and now - self.held_last <= HELD_GAP_S):
+                if self.quiet_since[i] is None:
+                    self.quiet_since[i] = now
+            else:
+                self.quiet_since[i] = None
+        want = [i for i in range(n) if role[i] == "borrow"]
+        if not want:
+            self.role, self.lend_limit, self.share = ["base"] * n, [BASE] * n, 0
+            return [BASE] * n
+        lenders = [i for i in range(n) if role[i] == "lend"]
+        prop = {i: self.lend_limit[i] for i in lenders}
+        new = []
+        if held:                                        # new lenders only while a card is being held back
+            for i in range(n):
+                if (self.quiet_since[i] is not None and now >= self.no_lend_until[i]
+                        and now - self.quiet_since[i] >= ENGAGE_S):
+                    prop[i] = _lend_cap(draw[i], slow[i])
+                    new.append(i)
+            new.sort(key=lambda i: (prop[i], slow[i], i))   # lowest limit (most watts freed) first
+        can = lenders + new                             # cards already lending keep doing so first
+        avail = {i: BASE - prop[i] for i in can}
+        share = _floor(min(full, sum(avail.values()) / len(want)))
+        if share < MIN_SHARE:
+            for i in lenders:
+                role[i] = "base"
+                self.lend_limit[i] = BASE
+            self.share = 0
+            return [BASE] * n
+        needed = len(want) * share
+        acc, used = 0, 0
+        for i in can:
+            if acc >= needed:
+                break
+            acc += avail[i]
+            used += 1
+        for i in can[used:]:
+            role[i] = "base"
+            self.lend_limit[i] = BASE
+        for i in can[:used]:
+            if role[i] != "lend":
+                role[i], self.lend_since[i], self.lend_limit[i] = "lend", now, prop[i]
+        self.share = share
+        return [self.lend_limit[i] if role[i] == "lend" else BASE + share if role[i] == "borrow" else BASE
+                for i in range(n)]
+
+
+def _floor(w):
+    return int(w // STEP) * STEP
+
+
+def selftest():
+    problem = check_settings()
+    assert problem is None, problem
+    n = 8
+    cold = [False] * n
+    s0, s1 = (0, 1, 6, 7), (2, 3, 4, 5)
+
+    def reading(busy, quiet):
+        return [busy if i in s0 else quiet for i in range(n)]
+
+    def run(pool, t0, seconds, draw, slow=None, long=None, hot=cold, capped=None):
+        """Feed the same reading every TICK for `seconds`; returns (time, last limits, number of changes)."""
+        slow, long = slow or draw, long or slow or draw
+        t, last, changes, prev = t0, None, 0, None
+        while t < t0 + seconds - 1e-9:
+            last = pool.step(t, draw, slow, long, hot, capped)
+            assert sum(last) <= n * BASE, last
+            assert all(MIN <= x <= MAX for x in last), last
+            if prev is not None and last != prev:
+                changes += 1
+            prev = last
+            t += TICK
+        return t, last, changes
+
+    split = [BASE + 35 if i in s0 else MIN for i in range(n)]
+    base = [BASE] * n
+    assert BASE == 135 and MIN == 100 and MAX == 180, "the self-test is written for the default settings"
+
+    # all idle: nothing moves
+    p = Pool(n)
+    t, lim, ch = run(p, 0, 10, [45] * n)
+    assert lim == base and ch == 0
+    # a long prefill: stage 0 on its cap, stage 1 at 75 W -> nothing before ENGAGE_S, then 170 / 100
+    t, lim, ch = run(p, t, ENGAGE_S - TICK, reading(133, 75))
+    assert lim == base, lim
+    t, lim, ch = run(p, t, 20, reading(133, 75))
+    assert lim == split and ch == 1, (lim, ch)
+    # the borrowers now sit on 170 W, the lenders burst on and off (long mean still low): no change
+    for _ in range(5):
+        t, lim, ch = run(p, t, 0.6, reading(168, 120), slow=reading(168, 105), long=reading(168, 88))
+        assert lim == split and ch == 0, (lim, ch)
+        t, lim, ch = run(p, t, 0.6, reading(168, 70), slow=reading(168, 85), long=reading(168, 88))
+        assert lim == split and ch == 0, (lim, ch)
+    # one lender is held back for long: it takes its power back, the borrowers share what is left (105 / 4)
+    long = reading(168, 88)
+    long[4] = 96
+    t, lim, ch = run(p, t, 1, reading(168, 80), long=long)
+    assert lim == [160, 160, 100, 100, 135, 100, 160, 160] and ch == 0, lim
+    # ... and it does not lend again before RELEND_S, however quiet it is; after that it does
+    t, lim, ch = run(p, t, RELEND_S - 1.5, reading(158, 80))
+    assert lim[4] == BASE and ch == 0, lim
+    t, lim, ch = run(p, t, 2, reading(158, 80))
+    assert lim == split, lim
+    # decode starts on every card: the lenders sit on their 100 W for SLOW_AVG_S -> everybody back to base,
+    # although their long mean is still low
+    t, lim, ch = run(p, t, SLOW_AVG_S - 2 * TICK, reading(150, 99), long=reading(150, 85))
+    assert lim == split, lim
+    t, lim, ch = run(p, t, 4 * TICK, reading(150, 99), long=reading(150, 86))
+    assert lim == base, lim
+    # all cards hover around their cap with nobody quiet (eight-user decode): no change at all
+    t, lim, ch = run(p, t, 30, [131, 124, 133, 127, 122, 134, 129, 125])
+    assert lim == base and ch == 0, (lim, ch)
+    # both stages busy near cap (>120 W): no change; partially quiet stage (108 W <= 120 W): proportional lend 120 W -> +15 W
+    p = Pool(n)
+    t, lim, ch = run(p, 0, 30, reading(131, 124))
+    assert lim == base and ch == 0
+    p = Pool(n)
+    t, lim, ch = run(p, 0, 10, reading(133, 108))
+    assert lim == [150 if i in s0 else 120 for i in range(n)] and ch == 1, (lim, ch)
+    # the other stage is idle only until the first chunk reaches it: no false start, also not right after a
+    # decode that had the first stage on its cap for a long time (seen live on GLM)
+    p = Pool(n)
+    t, lim, ch = run(p, 0, 1.4, reading(132, 45))
+    t, lim, ch2 = run(p, t, 20, reading(132, 124))
+    assert lim == base and ch + ch2 == 0
+    t, lim, ch = run(p, t, 1.0, reading(132, 45), slow=reading(132, 100))
+    t, lim, ch2 = run(p, t, 0.8, reading(132, 45), slow=reading(132, 80))
+    t, lim, ch3 = run(p, t, 20, reading(132, 124))
+    assert lim == base and ch + ch2 + ch3 == 0
+    # a lender is not judged on what it drew before it started lending
+    p = Pool(n)
+    t, lim, ch = run(p, 0, ENGAGE_S + 2 * TICK, reading(133, 75))
+    assert lim == split, lim
+    t, lim, ch = run(p, t, SLOW_AVG_S - 3 * TICK, reading(168, 75), long=reading(168, 110))
+    assert lim == split and ch == 0, lim
+    # the load ends before any card lends: a card that is no longer held back gets nothing lent to it
+    p = Pool(n)
+    t, lim, ch = run(p, 0, ENGAGE_S - 2 * TICK, reading(133, 120))
+    t, lim, ch2 = run(p, t, 1.0, reading(70, 70), slow=reading(125, 70))
+    assert lim == base and ch + ch2 == 0, lim
+    # the prefill ends: the borrowers' draw falls -> all back to base
+    p = Pool(n)
+    t, lim, ch = run(p, 0, 10, reading(133, 75))
+    assert lim == split
+    t, lim, ch = run(p, t, 1, reading(60, 60))
+    assert lim == base, lim
+    # one card held back, seven idle: it gets the ceiling and only two cards are lowered for it
+    p = Pool(n)
+    t, lim, ch = run(p, 0, 10, [134] + [50] * 7)
+    assert lim[0] == MAX and sorted(lim[1:]) == [MIN, MIN] + [BASE] * 5, lim
+    # one quiet card with small headroom cannot give four borrowers a share worth moving (< MIN_SHARE)
+    p = Pool(n)
+    t, lim, ch = run(p, 0, 10, [133, 133, 118, 125, 125, 125, 133, 133])
+    assert lim == base and ch == 0, lim
+    # a hot card does not borrow; one that turns hot while borrowing lets go
+    p = Pool(n)
+    hot = [True] + [False] * 7
+    t, lim, ch = run(p, 0, 10, reading(133, 75), hot=hot)
+    assert lim[0] == BASE and lim[1] > BASE and sum(lim) <= n * BASE, lim
+    p = Pool(n)
+    t, lim, ch = run(p, 0, 10, reading(133, 75))
+    t, lim, ch = run(p, t, 1, reading(168, 75), hot=hot)
+    assert lim[0] == BASE and lim[1] > BASE, lim
+    # a TP rank throttled by hardware SwPowerCap slightly below BASE - AT_LIMIT still borrows with its peers
+    p = Pool(n)
+    sag = reading(133, 75)
+    sag[6] = 124    # within RELEASE_W (15 W) of BASE (135 W), with SwPowerCap asserted
+    cap_mask = [i in s0 for i in range(n)]
+    t, lim, ch = run(p, 0, 10, sag, capped=cap_mask)
+    assert lim == split, lim
+    # random readings that wander: the invariants hold on every tick (run() checks them)
+    import random
+    rng = random.Random(1)
+    for cards in (2, 3, 4, 8, 10):
+        n = cards
+        cold = [False] * n
+        p = Pool(n)
+        t, level = 0.0, [rng.uniform(40, 140) for _ in range(n)]
+        for _ in range(4000):
+            level = [min(185, max(35, x + rng.uniform(-25, 25))) for x in level]
+            d = [x + rng.uniform(-10, 10) for x in level]
+            lim = p.step(t, d, level, [x + rng.uniform(-8, 8) for x in level],
+                         [rng.random() < 0.02 for _ in range(n)])
+            assert sum(lim) <= n * BASE and all(MIN <= x <= MAX for x in lim), lim
+            assert all(x == MIN or x == BASE or (MIN < x < BASE and (BASE - x) % STEP == 0)
+                       or (x > BASE and (x - BASE) % STEP == 0) for x in lim), lim
+            t += TICK
+    print("selftest ok")
+
+
+class Card:
+    def __init__(self, nv, index):
+        self.nv = nv
+        self.index = index
+        self.h = nv.nvmlDeviceGetHandleByIndex(index)
+        self.samples = collections.deque()
+        self.set_w = None       # the limit this daemon believes the card has
+
+    def read(self, now):
+        s = self.samples
+        w = self.nv.nvmlDeviceGetPowerUsage(self.h) / 1000.0
+        cap = False
+        if hasattr(self.nv, "nvmlDeviceGetCurrentClocksThrottleReasons"):
+            try:
+                cap = bool(self.nv.nvmlDeviceGetCurrentClocksThrottleReasons(self.h) & SW_POWER_CAP)
+            except self.nv.NVMLError:
+                cap = False
+        s.append((now, w, cap))
+        while s[0][0] < now - RECLAIM_S:
+            s.popleft()
+
+    def mean(self, now, span):
+        """Mean draw over the last `span` seconds (the latest sample at least)."""
+        v = [w for t, w, _ in self.samples if t >= now - span - 1e-6]
+        return sum(v) / len(v) if v else self.samples[-1][1]
+
+    def capped(self, now, span):
+        """Whether hardware SwPowerCap throttled at least half of the samples in the last `span` seconds."""
+        v = [c for t, _, c in self.samples if t >= now - span - 1e-6]
+        return (sum(v) * 2 >= len(v)) if v else self.samples[-1][2]
+
+    def limit(self):
+        return self.nv.nvmlDeviceGetPowerManagementLimit(self.h) / 1000.0
+
+    def temp(self):
+        try:
+            return self.nv.nvmlDeviceGetTemperature(self.h, self.nv.NVML_TEMPERATURE_GPU)
+        except self.nv.NVMLError:
+            return 0
+
+    def mem_temp(self):
+        if not hasattr(self.nv, "nvmlDeviceGetFieldValues"):
+            return 0
+        try:
+            v = self.nv.nvmlDeviceGetFieldValues(self.h, [FI_MEM_TEMP])[0]
+            return int(v.value.uiVal) if v.nvmlReturn == 0 else 0
+        except (self.nv.NVMLError, AttributeError, IndexError, TypeError, ValueError):
+            return 0
+
+    def set(self, watts):
+        self.nv.nvmlDeviceSetPowerManagementLimit(self.h, int(round(watts * 1000)))
+        self.set_w = watts
+
+
+def log(msg):
+    # the journal stamps the lines itself; add the time when run by hand
+    print(msg if os.environ.get("JOURNAL_STREAM") else time.strftime("%H:%M:%S ") + msg, flush=True)
+
+
+def save_state(prev, nxt):
+    try:
+        os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+        with open(STATE_FILE + ".tmp", "w") as f:
+            json.dump({"prev": prev, "next": nxt}, f)
+        os.replace(STATE_FILE + ".tmp", STATE_FILE)
+    except OSError:
+        pass
+
+
+def clear_state():
+    try:
+        os.unlink(STATE_FILE)
+    except OSError:
+        pass
+
+
+class Telemetry:
+    """Zero-disk-IO tmpfs telemetry (/run/gpu-power-pool/telemetry.json) quantifying pool usefulness and health."""
+
+    def __init__(self, n):
+        self.n = n
+        self.core_c = [0] * n
+        self.hbm_c = [0] * n
+        self.reset(time.monotonic())
+
+    def _wall(self):
+        return getattr(time, "time", time.monotonic)()
+
+    def reset(self, now):
+        n = self.n
+        self.t0 = now
+        self.since_ts = round(self._wall(), 2)
+        self.last_t = now
+        self.last_write_t = -1e9
+        self.last_hist_t = -1e9
+        self.was_splitting = False
+        self.episodes = 0
+        self.split_active_s = 0.0
+        self.surplus_joules = 0.0
+        self.peak_draw_w = 0.0
+        self.peak_limit_w = float(BASE)
+        self.peak_shift_w = 0
+        self.nvml_writes = 0
+        self.transitions = 0
+        self.swcap_rescues = 0
+        self.thermal_blocks = 0
+        self.card_boost_j = [0.0] * n
+        self.card_borrow_s = [0.0] * n
+        self.card_lend_s = [0.0] * n
+        self.card_pin_s = [0.0] * n
+        self.hist = collections.deque(maxlen=HIST_POINTS)
+        self.events = collections.deque(maxlen=20)
+
+    def note_transition(self, prev_lim, new_lim, draw, roles, rescued, therm_blocked):
+        writes = sum(1 for a, b in zip(prev_lim, new_lim) if abs(a - b) > 0.5)
+        self.nvml_writes += writes
+        self.transitions += 1
+        self.swcap_rescues += rescued
+        self.thermal_blocks += therm_blocked
+        splitting = any(r == "borrow" for r in roles) and any(r == "lend" for r in roles)
+        if splitting and not self.was_splitting:
+            self.episodes += 1
+            kind = "engage"
+        elif not splitting and self.was_splitting:
+            kind = "release"
+        else:
+            kind = "adjust"
+        self.was_splitting = splitting
+        shift = sum(max(0, int(round(x)) - BASE) for x in new_lim)
+        self.peak_shift_w = max(self.peak_shift_w, shift)
+        self.peak_limit_w = max(self.peak_limit_w, max(new_lim))
+        self.events.appendleft({
+            "ts": round(self._wall(), 2),
+            "kind": kind,
+            "shift_w": shift,
+            "limits": [int(round(x)) for x in new_lim],
+            "draw": [round(x, 1) for x in draw],
+            "borrowers": [i for i, r in enumerate(roles) if r == "borrow"],
+            "lenders": [i for i, r in enumerate(roles) if r == "lend"],
+        })
+
+    def tick(self, now, mode, limits, draw, slow, capped, hot, roles):
+        dt = max(0.0, min(2.0, now - self.last_t))
+        self.last_t = now
+        wall = self._wall()
+        lims = [int(round(x)) for x in limits] if limits else [BASE] * self.n
+        shift_w = sum(max(0, x - BASE) for x in lims)
+        surplus_w = 0.0
+        pinned_cnt = 0
+        if mode in ("managing", "splitting") and dt > 0:
+            if shift_w > 0:
+                self.split_active_s += dt
+            for i in range(self.n):
+                if roles[i] == "borrow" and lims[i] > BASE:
+                    self.peak_draw_w = max(self.peak_draw_w, draw[i])
+                    self.card_borrow_s[i] += dt
+                    over = max(0.0, min(draw[i], float(lims[i])) - BASE)
+                    surplus_w += over
+                    j = over * dt
+                    self.surplus_joules += j
+                    self.card_boost_j[i] += j
+                elif roles[i] == "lend":
+                    self.card_lend_s[i] += dt
+                    llim = lims[i]
+                    if draw[i] >= llim - AT_LIMIT or (capped[i] and draw[i] >= llim - HEADROOM + 1.0):
+                        self.card_pin_s[i] += dt
+                        pinned_cnt += 1
+        else:
+            for i in range(self.n):
+                if roles[i] == "borrow" and lims[i] > BASE:
+                    surplus_w += max(0.0, min(draw[i], float(lims[i])) - BASE)
+
+        if now - self.last_hist_t >= HIST_STEP_S - 1e-6:
+            self.last_hist_t = now
+            self.hist.append((
+                round(wall, 1),
+                shift_w,
+                round(surplus_w, 1),
+                round(sum(draw), 1),
+                sum(1 for r in roles if r == "borrow" and shift_w > 0),
+                sum(1 for r in roles if r == "lend"),
+                pinned_cnt,
+            ))
+
+    def flush(self, now, mode, limits, draw, slow, capped, hot, roles, force=False):
+        if not force and now - self.last_write_t < TELEM_S:
+            return
+        self.last_write_t = now
+        rdir = os.path.dirname(STATE_FILE)
+        reset_file = os.path.join(rdir, "reset")
+        if os.path.exists(reset_file):
+            try:
+                os.unlink(reset_file)
+            except OSError:
+                pass
+            self.reset(now)
+        lims = [int(round(x)) for x in limits] if limits else [BASE] * self.n
+        shift_w = sum(max(0, x - BASE) for x in lims)
+        eff_mode = "splitting" if (mode == "managing" and shift_w > 0) else mode
+        surplus_w = sum(max(0.0, min(draw[i], float(lims[i])) - BASE)
+                        for i in range(self.n) if roles[i] == "borrow" and lims[i] > BASE)
+        tot_borrow_s = sum(self.card_borrow_s)
+        tot_pin_s = sum(self.card_pin_s)
+        tot_lend_s = sum(self.card_lend_s)
+        clean_pct = (100.0 * tot_borrow_s / (tot_borrow_s + tot_pin_s)) if (tot_borrow_s + tot_pin_s) > 0 else 100.0
+        up_s = max(0.001, now - self.t0)
+        h_list = list(self.hist)
+        quiet_cnt = sum(1 for i in range(self.n) if draw[i] <= LEND_BELOW and slow[i] <= LEND_BELOW)
+        cap_cnt = sum(1 for i in range(self.n) if draw[i] >= BASE - AT_LIMIT or (capped[i] and draw[i] >= BASE - RELEASE))
+        pool_pct = round(100.0 * sum(draw) / max(1.0, float(self.n * BASE)), 1)
+        if eff_mode == "splitting":
+            b_cnt = sum(1 for i in range(self.n) if roles[i] == "borrow" and lims[i] > BASE)
+            l_lims = [lims[i] for i, r in enumerate(roles) if r == "lend"]
+            l_cnt = len(l_lims)
+            l_rng = f"{min(l_lims)} W" if min(l_lims) == max(l_lims) else f"{min(l_lims)}-{max(l_lims)} W"
+            diag = f"Boosting {b_cnt} card(s) up to {max(lims)} W using {l_cnt} lender(s) @ {l_rng}"
+        elif eff_mode != "managing":
+            diag = f"Pool {eff_mode.replace('_', ' ')}"
+        elif cap_cnt == 0:
+            diag = f"No cards power-capped ({pool_pct}% of {self.n * BASE} W pool used)"
+        elif quiet_cnt == 0:
+            diag = f"All {self.n} cards busy ({pool_pct}% of {self.n * BASE} W pool used · 0 quiet cards <={int(LEND_BELOW)} W to lend)"
+        else:
+            diag = f"{quiet_cnt} quiet card(s) <={int(LEND_BELOW)} W beside {cap_cnt} capped (waiting {ENGAGE_S:g}s window / >={int(MIN_SHARE)} W share)"
+        payload = {
+            "ts": round(self._wall(), 2),
+            "uptime_s": round(up_s, 1),
+            "mode": eff_mode,
+            "diagnosis": diag,
+            "config": {
+                "base_w": BASE, "min_w": MIN, "max_w": MAX, "budget_w": self.n * BASE,
+                "lend_below_w": LEND_BELOW, "lend_headroom_w": HEADROOM, "min_share_w": MIN_SHARE,
+                "tick_hz": round(1.0 / TICK, 1), "idle_hz": round(1.0 / IDLE_TICK, 1),
+                "check_hz": round(1.0 / CHECK_S, 1), "engage_s": ENGAGE_S,
+                "avg_s": AVG_S, "slow_avg_s": SLOW_AVG_S, "hot_c": HOT_C, "hot_mem_c": HOT_MEM_C,
+            },
+            "live": {
+                "sum_limits_w": sum(lims),
+                "sum_draw_w": round(sum(draw), 1),
+                "shift_w": shift_w,
+                "surplus_draw_w": round(surplus_w, 1),
+                "borrowers": [i for i in range(self.n) if roles[i] == "borrow" and lims[i] > BASE],
+                "lenders": [i for i in range(self.n) if roles[i] == "lend"],
+                "swcap_cards": [i for i, c in enumerate(capped) if c],
+                "hot_cards": [i for i, h in enumerate(hot) if h],
+            },
+            "session": {
+                "since_ts": self.since_ts,
+                "episodes": self.episodes,
+                "split_active_s": round(self.split_active_s, 1),
+                "active_duty_pct": round(100.0 * self.split_active_s / up_s, 2),
+                "surplus_joules": round(self.surplus_joules, 1),
+                "surplus_wh": round(self.surplus_joules / 3600.0, 3),
+                "est_extra_prefill_tok": int(round(self.surplus_joules * TOK_PER_JOULE_EST)),
+                "borrow_card_s": round(tot_borrow_s, 1),
+                "lend_card_s": round(tot_lend_s, 1),
+                "lender_pin_card_s": round(tot_pin_s, 2),
+                "clean_efficiency_pct": round(clean_pct, 2),
+                "peak_draw_w": round(self.peak_draw_w, 1),
+                "peak_limit_w": int(round(self.peak_limit_w)),
+                "peak_shift_w": self.peak_shift_w,
+                "nvml_writes": self.nvml_writes,
+                "transitions": self.transitions,
+                "writes_per_min": round(self.nvml_writes / max(up_s / 60.0, 1.0 / 60.0), 2),
+                "swcap_rescues": self.swcap_rescues,
+                "thermal_blocks": self.thermal_blocks,
+            },
+            "cards": [
+                {
+                    "id": i,
+                    "role": roles[i] if (roles[i] != "borrow" or lims[i] > BASE) else "capped",
+                    "limit_w": lims[i],
+                    "delta_w": lims[i] - BASE,
+                    "draw_w": round(draw[i], 1),
+                    "slow_w": round(slow[i], 1),
+                    "sw_cap": bool(capped[i]),
+                    "hot": bool(hot[i]),
+                    "core_c": self.core_c[i],
+                    "hbm_c": self.hbm_c[i],
+                    "boost_j": round(self.card_boost_j[i], 1),
+                    "borrow_s": round(self.card_borrow_s[i], 1),
+                    "lend_s": round(self.card_lend_s[i], 1),
+                    "pin_s": round(self.card_pin_s[i], 2),
+                }
+                for i in range(self.n)
+            ],
+            "history": {
+                "ts": [p[0] for p in h_list],
+                "shift_w": [p[1] for p in h_list],
+                "surplus_w": [p[2] for p in h_list],
+                "draw_w": [p[3] for p in h_list],
+                "borrowers": [p[4] for p in h_list],
+                "lenders": [p[5] for p in h_list],
+                "pinned": [p[6] for p in h_list],
+            },
+            "events": list(self.events),
+        }
+        try:
+            os.makedirs(rdir, exist_ok=True)
+            tp = os.path.join(rdir, "telemetry.json")
+            tmp = tp + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(payload, f, separators=(",", ":"))
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, tp)
+        except OSError:
+            pass
+
+
+def main():
+    if "--selftest" in sys.argv:
+        selftest()
+        return 0
+    problem = check_settings()
+    if problem:
+        log(problem)
+        return 2
+    import pynvml as nv
+    once = "--once" in sys.argv
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    if hasattr(signal, "SIGHUP"):                   # settings come from the environment: restart to apply them
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+    tries = 0
+    while True:                     # at boot the driver may not be up yet
+        try:
+            nv.nvmlInit()
+            cards = [Card(nv, i) for i in range(nv.nvmlDeviceGetCount())]
+            ranges = [nv.nvmlDeviceGetPowerManagementLimitConstraints(c.h) for c in cards]
+            break
+        except nv.NVMLError as e:
+            if once:
+                log(f"NVML is not ready: {e}")
+                return 1
+            if tries % 20 == 0:
+                log(f"NVML is not ready ({e}); trying again every 30 s")
+            tries += 1
+            if stop.wait(30):
+                return 0
+    n = len(cards)
+    if n < 2:
+        log(f"{n} card(s): nothing to share")
+        return 0
+    lo, hi = max(r[0] for r in ranges) / 1000.0, min(r[1] for r in ranges) / 1000.0
+    if MIN < lo or MAX > hi:
+        log(f"settings: the cards accept limits of {lo:.0f}-{hi:.0f} W, but MIN_W is {MIN} and MAX_W is {MAX}")
+        return 2
+    log(f"gpu-power-pool: {n} cards, base {BASE} W each ({n * BASE} W in total), "
+        f"cards <={LEND_BELOW:g} W lend down to {MIN}-{BASE - STEP} W, borrowers up to {MAX} W")
+
+    def set_all(target, current, guard=False):
+        """Lower first, then raise. With guard, each card is read again just before it is written, and the
+        first limit that is not what this daemon set ends the pass (returns False): it is someone else's."""
+        for lower in (True, False):
+            for c, t, l in zip(cards, target, current):
+                if (t < l - 0.5) if lower else (t > l + 0.5):
+                    if guard and abs(c.limit() - c.set_w) > 0.5:
+                        return False
+                    c.set(t)
+        return True
+
+    def own_to_base(why):
+        """Best effort, card by card: put back to base the cards that still carry a limit this daemon set."""
+        moved, failed = [], False
+        for raise_pass in (False, True):
+            for c in cards:
+                if c.set_w is None or abs(c.set_w - BASE) <= 0.5:
+                    continue
+                if (c.set_w < BASE) != raise_pass:
+                    continue
+                try:
+                    if abs(c.limit() - c.set_w) <= 0.5:     # still what this daemon set: undo it
+                        c.set(BASE)
+                        moved.append(c.index)
+                    else:                                   # something else set it meanwhile: not ours any more
+                        c.set_w = BASE
+                except nv.NVMLError:
+                    failed = True
+        if moved:
+            log(f"card(s) {' '.join(map(str, sorted(moved)))} back to {BASE} W ({why})")
+        if not failed:
+            clear_state()
+        return failed
+
+    if once:
+        try:
+            now = time.monotonic()
+            for c in cards:
+                c.read(now)
+            log("draw   " + " ".join(f"{c.mean(now, 0):5.0f}" for c in cards))
+            log("limit  " + " ".join(f"{c.limit():5.0f}" for c in cards))
+            log("swcap  " + " ".join(f"{'yes' if c.capped(now, 0) else 'no':>5s}" for c in cards))
+            log("core C " + " ".join(f"{c.temp():5.0f}" for c in cards))
+            log("hbm  C " + " ".join(f"{c.mem_temp():5.0f}" for c in cards))
+        except nv.NVMLError as e:
+            log(f"NVML read failed: {e}")
+            return 1
+        return 0
+
+    # Limits an earlier run of this daemon left behind (it was killed): put them back to base, card by
+    # card. A limit that is not what that run set on the card is someone else's and stays.
+    try:
+        with open(STATE_FILE) as f:
+            st = json.load(f)
+        cur = [int(round(c.limit())) for c in cards]
+        if len(st["prev"]) == n == len(st["next"]):
+            back = [BASE if x != BASE and x in (p, q) else x for x, p, q in zip(cur, st["prev"], st["next"])]
+            if back != cur:
+                set_all(back, cur)
+                log("put back the limits an earlier run left behind (" + " ".join(map(str, cur)) + " -> "
+                    + " ".join(map(str, back)) + ")")
+        clear_state()
+    except (OSError, ValueError, KeyError, TypeError):
+        clear_state()
+    except nv.NVMLError as e:
+        log(f"could not put back the limits an earlier run left behind: {e}")
+
+    pool = Pool(n)
+    telem = Telemetry(n)
+    managing = False        # False while someone else's limits are in place
+    tidy = None             # the limits seen when standing back, while cards of ours still wait to be put back
+    limits = hot = None
+    checked_at = quiet_logged = -1e9
+    fails = 0
+
+    def trouble(what, e):
+        nonlocal managing, pool, limits, fails, quiet_logged, tidy
+        fails += 1
+        if fails == 1 or time.monotonic() - quiet_logged >= 600:
+            log(f"{what} ({e}); trying again, at most once a minute")
+            quiet_logged = time.monotonic()
+        left = tidy == [] or ((managing or tidy is not None) and own_to_base("after an NVML error"))
+        # a card of ours that could not be put back is tried again by the stand-back branch ([] matches no reading)
+        managing, pool, limits, tidy = False, Pool(n), None, ([] if left else None)
+        telem.was_splitting = False
+        z = [0.0] * n
+        zf = [False] * n
+        telem.flush(time.monotonic(), "trouble", [BASE] * n, z, z, zf, zf, pool.role, force=True)
+        for c in cards:
+            c.samples.clear()
+        stop.wait(min(60, 5 * fails))
+
+    try:
+        while not stop.is_set():
+            now = time.monotonic()
+            try:
+                if limits is None or now - checked_at >= CHECK_S:
+                    limits = [c.limit() for c in cards]
+                    cores = [c.temp() for c in cards]
+                    hbms = [c.mem_temp() for c in cards]
+                    telem.core_c, telem.hbm_c = cores, hbms
+                    hot = [tc >= HOT_C or tm >= HOT_MEM_C for tc, tm in zip(cores, hbms)]
+                    checked_at = now
+                for c in cards:
+                    c.read(now)
+            except nv.NVMLError as e:
+                trouble("NVML read failed", e)
+                continue
+            draw_now = [c.mean(now, AVG_S) for c in cards]
+            slow_now = [c.mean(now, SLOW_AVG_S) for c in cards]
+            cap_now = [c.capped(now, AVG_S) for c in cards]
+            if os.path.exists(PAUSE_FILE):
+                if managing or tidy is not None:
+                    tidy = [] if own_to_base("paused") else None
+                    managing, pool = False, Pool(n)
+                    telem.was_splitting = False
+                telem.tick(now, "paused", limits, draw_now, slow_now, cap_now, hot, pool.role)
+                telem.flush(now, "paused", limits, draw_now, slow_now, cap_now, hot, pool.role)
+                limits = None
+                stop.wait(1)
+                continue
+            if not managing:
+                # start (or resume) only from a clean state: every card at its base limit
+                if all(abs(l - BASE) <= 0.5 for l in limits):
+                    for c in cards:
+                        c.set_w = BASE
+                    pool, managing, fails, tidy = Pool(n), True, 0, None
+                    telem.was_splitting = False
+                    log("managing: every card is at its base limit")
+                else:
+                    seen = [int(round(l)) for l in limits]
+                    if tidy is not None:
+                        # Cards of ours still carry a lent or borrowed limit. Put them back once the other
+                        # tool is done (nothing changed for one pass), so that none of its writes is undone.
+                        if seen == tidy:
+                            tidy = seen if own_to_base("standing back") else None
+                        else:
+                            tidy = seen
+                    elif now - quiet_logged >= 600:
+                        log("standing back: limits are not at base (" + " ".join(map(str, seen)) + ")")
+                        quiet_logged = now
+                    telem.tick(now, "standing_back", limits, draw_now, slow_now, cap_now, hot, pool.role)
+                    telem.flush(now, "standing_back", limits, draw_now, slow_now, cap_now, hot, pool.role)
+                    limits = None
+                    stop.wait(1)
+                    continue
+            else:
+                theirs = [c.index for l, c in zip(limits, cards) if abs(l - c.set_w) > 0.5]
+                if theirs:
+                    log("standing back: something else changed the limit of card(s) " + " ".join(map(str, theirs))
+                        + " (" + " ".join(f"{l:.0f}" for l in limits) + ")")
+                    tidy = [int(round(l)) for l in limits]
+                    managing, pool, limits, quiet_logged = False, Pool(n), None, now
+                    telem.was_splitting = False
+                    telem.flush(now, "standing_back", tidy, draw_now, slow_now, cap_now, hot, pool.role, force=True)
+                    stop.wait(1)
+                    continue
+            draw, slow, capped = draw_now, slow_now, cap_now
+            long = [c.mean(now, pool.reclaim_span(i, now)) if pool.role[i] == "lend" else slow[i]
+                    for i, c in enumerate(cards)]
+            prev_roles = list(pool.role)
+            target = pool.step(now, draw, slow, long, hot, capped)
+            current = [int(round(l)) for l in limits]
+            changed = target != current
+            if changed:
+                try:
+                    save_state(current, target)
+                    if not set_all(target, limits, guard=True):
+                        limits = None       # a limit was set by something else a moment ago: read them all
+                        continue            # again; the check above then stands back
+                except nv.NVMLError as e:
+                    trouble("setting a limit failed", e)
+                    continue
+                rescued = sum(
+                    1 for i in range(n)
+                    if current[i] <= BASE < target[i] and draw[i] < BASE - AT_LIMIT and capped[i]
+                )
+                therm_blk = sum(
+                    1 for i in range(n)
+                    if hot[i] and (draw[i] >= BASE - AT_LIMIT or capped[i] or prev_roles[i] == "borrow")
+                )
+                limits = [float(t) for t in target]
+                telem.note_transition(current, target, draw, pool.role, rescued, therm_blk)
+                log("limits " + " ".join(map(str, target)) + f"  (sum {sum(target)} W; draw "
+                    + " ".join(f"{d:.0f}" for d in draw) + ")")
+                if all(t == BASE for t in target):
+                    clear_state()
+            telem.tick(now, "managing", limits, draw, slow, capped, hot, pool.role)
+            telem.flush(now, "managing", limits, draw, slow, capped, hot, pool.role, force=changed)
+            quiet = all(r == "base" for r in pool.role) and max(draw) < BASE - 30
+            stop.wait(IDLE_TICK if quiet else TICK)
+    finally:
+        if managing or tidy:        # not for [] = waiting for a card that does not answer: the next start does it
+            own_to_base("exit")
+        z = [0.0] * n
+        zf = [False] * n
+        telem.flush(time.monotonic(), "stopped", [BASE] * n, z, z, zf, zf, ["base"] * n, force=True)
+        try:
+            nv.nvmlShutdown()
+        except nv.NVMLError:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

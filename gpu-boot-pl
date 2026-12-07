@@ -1,0 +1,5 @@
+#!/bin/sh
+# gpu-boot-pl: print the per-card boot power limit in watts (BASE_W in /etc/gpu-power-limit.conf).
+# For scripts that change the limit for a run and put it back afterwards: nvidia-smi -pl "$(gpu-boot-pl)"
+w=$(sed -n 's/^BASE_W=\([0-9][0-9]*\)[[:space:]]*$/\1/p' /etc/gpu-power-limit.conf 2>/dev/null | tail -1)
+echo "${w:-160}"
