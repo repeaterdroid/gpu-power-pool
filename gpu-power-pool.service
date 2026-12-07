@@ -1,7 +1,7 @@
 [Unit]
 Description=Share a fixed GPU power budget between the cards (quiet cards lend to capped cards)
 # Order only: the daemon checks the limits itself and stands back unless every card is at BASE_W.
-After=nvidia-persistenced.service gpu-power-limit.service 170tune-bootcheck.service
+After=nvidia-persistenced.service gpu-power-limit.service
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
@@ -12,7 +12,7 @@ Type=simple
 Environment=BASE_W=160 MIN_W=100 MAX_W=180
 EnvironmentFile=-/etc/gpu-power-limit.conf
 EnvironmentFile=-/etc/gpu-power-pool.conf
-ExecStart=/opt/gpu-telemetry/venv/bin/python -I /usr/local/sbin/gpu-power-pool
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/gpu-power-pool
 # The limits it last set, so that a start after a kill can put them back.
 RuntimeDirectory=gpu-power-pool
 RuntimeDirectoryPreserve=yes

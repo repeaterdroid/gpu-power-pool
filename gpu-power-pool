@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """gpu-power-pool: share one fixed power budget between the cards.
 
-Every card keeps its base limit (BASE_W) until some card is held back by that limit while other cards draw
-far less than theirs. Then the quiet cards' limit goes down to MIN_W and what that frees is shared equally
-by the cards that are held back (never above MAX_W). The sum of the limits never passes cards x BASE_W:
-limits are lowered first and raised second.
+Every card keeps its base limit (BASE_W) until some card is held back by that limit while other cards have
+unused power headroom. Then under-utilized cards lower their limits proportionally (down toward MIN_W) and
+what that frees is shared equally by the cards that are held back (never above MAX_W). The sum of the limits
+never passes cards x BASE_W: limits are lowered first and raised second.
 
 Limits are written only when a card changes role, so a steady load causes no writes at all:
   base    limit BASE_W.
@@ -20,9 +20,8 @@ Limits are written only when a card changes role, so a steady load causes no wri
           reached that limit minus AT_LIMIT_W. Then it does not lend again for RELEND_S.
 Nothing moves unless every borrower would gain at least MIN_SHARE_W.
 
-Why: with pipeline stages (tp4pp2) a long prefill can load one stage's four cards to their cap while the
-other four idle at ~75 W. Measured 2026-11-26 on DeepSeek-V4.1 tp4pp2: 135 W each = 5,130 tok/s;
-170 W on the working stage with 100 W on the other (the same 1,080 W in total) = 6,930 tok/s.
+Why: when multiple GPUs share a PSU or circuit budget, static per-card caps throttle active cards even while
+peer cards sit idle or lightly loaded. Pooling lets active cards use idle peers' headroom under one total cap.
 
   gpu-power-pool              run (root; settings from the environment, see below)
   gpu-power-pool --selftest   check the rule on the host, no GPU access
@@ -55,7 +54,7 @@ def _env(name, default):
 
 
 BASE = int(round(_env("BASE_W", 135)))      # every card's own limit, as gpu-power-limit.service sets it
-MIN = int(round(_env("MIN_W", 100)))        # a lender's limit (the card's own minimum is 100 W)
+MIN = int(round(_env("MIN_W", 100)))        # minimum limit a lender may be lowered to
 MAX = int(round(_env("MAX_W", 180)))        # a borrower's ceiling
 AT_LIMIT = _env("AT_LIMIT_W", 5)            # a card drawing within this of its limit is held back by it
 RELEASE = _env("RELEASE_W", 15)             # a borrower lets go once it draws this much under BASE_W
@@ -63,7 +62,7 @@ LEND_BELOW = _env("LEND_BELOW_W", BASE - 15)  # cards drawing at or below this (
 HEADROOM = _env("LEND_HEADROOM_W", 10)      # cushion left above a lender's draw when latching its lowered limit
 MIN_SHARE = _env("MIN_SHARE_W", 5)          # no transfer unless every borrower gains at least this (1 STEP_W)
 STEP = max(1, int(round(_env("STEP_W", 5))))  # a borrower's share is a multiple of this
-TICK = _env("TICK_S", 0.1)                  # 10 Hz active poll (matches GA100's 100 ms hardware PMU update period)
+TICK = _env("TICK_S", 0.1)                  # 10 Hz active poll (matches NVIDIA's ~100 ms hardware PMU averaging window)
 IDLE_TICK = _env("IDLE_TICK_S", 0.2)        # 5 Hz idle poll while every card is quiet and at its base limit
 AVG_S = _env("AVG_S", 0.3)                  # "held back" is judged on the mean draw / SwPowerCap over this long
 SLOW_AVG_S = _env("SLOW_AVG_S", 1.15)       # a borrower lets go, and a lender qualifies/reclaims, on this mean
@@ -73,7 +72,7 @@ HELD_GAP_S = 1.0                            # a break this short in "held back" 
 RELEND_S = _env("RELEND_S", 10.0)           # a lender that took its power back waits this long to lend again
 CHECK_S = _env("CHECK_S", 0.25)             # 4 Hz re-read of set limits and core/HBM temperatures
 HOT_C = _env("HOT_C", 85)                   # a card at or above this GPU core temperature does not borrow
-HOT_MEM_C = _env("HOT_MEM_C", 90)           # a card at or above this HBM temperature does not borrow
+HOT_MEM_C = _env("HOT_MEM_C", 90)           # a card at or above this VRAM/HBM temperature does not borrow
 SW_POWER_CAP = 0x4                          # nvmlClocksThrottleReasonSwPowerCap
 FI_MEM_TEMP = 82                            # NVML_FI_DEV_MEMORY_TEMP
 TELEM_S = 1.0                               # how often /run/gpu-power-pool/telemetry.json is refreshed
@@ -283,7 +282,7 @@ def selftest():
     t, lim, ch = run(p, 0, 10, reading(133, 108))
     assert lim == [150 if i in s0 else 120 for i in range(n)] and ch == 1, (lim, ch)
     # the other stage is idle only until the first chunk reaches it: no false start, also not right after a
-    # decode that had the first stage on its cap for a long time (seen live on GLM)
+    # workload phase that had the first group on its cap for a long time
     p = Pool(n)
     t, lim, ch = run(p, 0, 1.4, reading(132, 45))
     t, lim, ch2 = run(p, t, 20, reading(132, 124))
