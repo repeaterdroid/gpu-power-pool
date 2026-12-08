@@ -3,8 +3,10 @@
 
 Every card keeps its base limit (BASE_W) until some card is held back by that limit while other cards have
 unused power headroom. Then under-utilized cards lower their limits proportionally (down toward MIN_W) and
-what that frees is shared equally by the cards that are held back (never above MAX_W). The sum of the limits
-never passes cards x BASE_W: limits are lowered first and raised second.
+what that frees is shared equally by the cards that are held back (never above MAX_W). When a lending card is
+actually drawing <= MIN_W, its actual STEP_W-quantized draw (rather than the MIN_W NVML register floor) is used
+as its power-budget base (ratcheting up automatically if sub-MIN_W draw rises), so total budgeted power never
+passes cards x BASE_W: limits are lowered first and raised second.
 
 Limits are written only when a card changes role, so a steady load causes no writes at all:
   base    limit BASE_W.
@@ -100,9 +102,17 @@ def check_settings():
 
 
 def _lend_cap(d_fast, d_slow):
-    """Latched lender limit leaving LEND_HEADROOM_W above current draw, rounded up to STEP_W."""
+    """Latched NVML lender limit leaving LEND_HEADROOM_W above current draw, rounded up to STEP_W (>= MIN_W)."""
     raw = int(math.ceil((max(d_fast, d_slow) + HEADROOM) / STEP)) * STEP
     return max(MIN, min(BASE - STEP, raw))
+
+
+def _lend_budget(d_fast, d_slow):
+    """Power-budget base (W) reserved for a lender: actual STEP_W-ceiled draw when <= MIN_W, else _lend_cap."""
+    d = max(d_fast, d_slow)
+    if d <= MIN:
+        return min(MIN, max(STEP, int(math.ceil(d / STEP)) * STEP))
+    return _lend_cap(d_fast, d_slow)
 
 
 class Pool:
@@ -111,13 +121,18 @@ class Pool:
     def __init__(self, n):
         self.n = n
         self.role = ["base"] * n
-        self.lend_limit = [BASE] * n    # latched limit per card (MIN .. BASE - STEP while lending)
+        self.lend_limit = [BASE] * n    # latched NVML limit per card (MIN .. BASE - STEP while lending)
+        self.lend_budget = [BASE] * n   # budgeted watts per card (actual STEP_W draw when <= MIN_W, else lend_limit)
         self.share = 0                  # what every borrower has on top of BASE right now
         self.lend_since = [0.0] * n     # when each lending card started
         self.last_under = [0.0] * n     # when its draw was last clearly under its lowered limit
         self.no_lend_until = [0.0] * n
         self.quiet_since = [None] * n   # since when each card could lend to a card that is held back
         self.held_last = -1e9           # when a card was last seen held back
+
+    def effective_budgets(self, limits):
+        """Per-card budgeted watts (lend_budget for active lenders, enforced NVML limit for all other cards)."""
+        return [self.lend_budget[i] if self.role[i] == "lend" else limits[i] for i in range(self.n)]
 
     def reclaim_span(self, i, now):
         """The stretch a lender's "long" mean is to be taken over: since it started lending, RECLAIM_S at most."""
@@ -127,7 +142,7 @@ class Pool:
         """draw / slow = each card's mean draw over AVG_S / SLOW_AVG_S in watts; long = its mean over
         reclaim_span() (only read for cards that lend); hot = cards that may not borrow; capped = cards
         whose clocks were throttled by hardware SwPowerCap over AVG_S.
-        Returns one whole-watt limit per card; their sum is at most cards x BASE."""
+        Returns one whole-watt NVML limit per card; sum(effective_budgets) is at most cards x BASE."""
         n, role = self.n, self.role
         if capped is None:
             capped = [False] * n
@@ -148,7 +163,13 @@ class Pool:
                 if pinned or (now - self.lend_since[i] >= SLOW_AVG_S and long[i] >= llim - AT_LIMIT):
                     role[i] = "base"                    # the lowered limit is holding it back
                     self.lend_limit[i] = BASE
+                    self.lend_budget[i] = BASE
                     self.no_lend_until[i] = now + RELEND_S
+                elif (self.lend_budget[i] < llim and slow[i] > self.lend_budget[i] + AT_LIMIT
+                      and (not at_lend_cap(i, llim)
+                           or any(at_borrow_cap(j, BASE) for j in range(n) if role[j] == "borrow"))):
+                    # Sub-MIN_W lender's sustained draw rose while borrowers still use >= BASE: ratchet budget base up
+                    self.lend_budget[i] = min(llim, _lend_budget(slow[i], slow[i]))
             elif role[i] == "borrow" and (hot[i] or slow[i] < BASE - RELEASE):
                 role[i] = "base"                        # it no longer uses more than its base limit
         held = False
@@ -160,6 +181,10 @@ class Pool:
                 held = True
         if held:
             self.held_last = now
+            for i in range(n):
+                if role[i] == "lend" and max(draw[i], slow[i]) <= min(MIN, self.lend_budget[i] - RELEASE):
+                    # Sub-MIN_W lender dropped significantly further while borrowers remain capped: harvest extra watts
+                    self.lend_budget[i] = _lend_budget(draw[i], slow[i])
         for i in range(n):                              # how long has each card been quiet beside a held-back one
             if (role[i] == "base" and draw[i] <= LEND_BELOW and slow[i] <= LEND_BELOW
                     and now - self.held_last <= HELD_GAP_S):
@@ -169,40 +194,53 @@ class Pool:
                 self.quiet_since[i] = None
         want = [i for i in range(n) if role[i] == "borrow"]
         if not want:
-            self.role, self.lend_limit, self.share = ["base"] * n, [BASE] * n, 0
+            self.role, self.lend_limit, self.lend_budget, self.share = ["base"] * n, [BASE] * n, [BASE] * n, 0
             return [BASE] * n
-        lenders = [i for i in range(n) if role[i] == "lend"]
+        lenders = sorted((i for i in range(n) if role[i] == "lend"),
+                         key=lambda i: (self.lend_budget[i], self.lend_limit[i], self.lend_since[i], i))
         prop = {i: self.lend_limit[i] for i in lenders}
+        prop_bud = {i: self.lend_budget[i] for i in lenders}
         new = []
         if held:                                        # new lenders only while a card is being held back
             for i in range(n):
                 if (self.quiet_since[i] is not None and now >= self.no_lend_until[i]
                         and now - self.quiet_since[i] >= ENGAGE_S):
                     prop[i] = _lend_cap(draw[i], slow[i])
+                    prop_bud[i] = _lend_budget(draw[i], slow[i])
                     new.append(i)
-            new.sort(key=lambda i: (prop[i], slow[i], i))   # lowest limit (most watts freed) first
+            new.sort(key=lambda i: (prop_bud[i], prop[i], slow[i], i))   # lowest budget base (most watts freed) first
         can = lenders + new                             # cards already lending keep doing so first
-        avail = {i: BASE - prop[i] for i in can}
+        avail = {i: BASE - prop_bud[i] for i in can}
         share = _floor(min(full, sum(avail.values()) / len(want)))
         if share < MIN_SHARE:
             for i in lenders:
                 role[i] = "base"
                 self.lend_limit[i] = BASE
+                self.lend_budget[i] = BASE
             self.share = 0
             return [BASE] * n
         needed = len(want) * share
-        acc, used = 0, 0
+        acc, chosen = 0, []
         for i in can:
             if acc >= needed:
                 break
             acc += avail[i]
-            used += 1
-        for i in can[used:]:
-            role[i] = "base"
-            self.lend_limit[i] = BASE
-        for i in can[:used]:
+            chosen.append(i)
+        if len(chosen) > len(lenders):                  # drop any smaller lender made redundant by a newly added one
+            for i in sorted(list(chosen),
+                            key=lambda j: (-prop_bud[j], role[j] == "lend", -self.lend_since[j], -j)):
+                if acc - avail[i] >= needed:
+                    acc -= avail[i]
+                    chosen.remove(i)
+        keep = set(chosen)
+        for i in can:
+            if i not in keep:
+                role[i] = "base"
+                self.lend_limit[i] = BASE
+                self.lend_budget[i] = BASE
+        for i in chosen:
             if role[i] != "lend":
-                role[i], self.lend_since[i], self.lend_limit[i] = "lend", now, prop[i]
+                role[i], self.lend_since[i], self.lend_limit[i], self.lend_budget[i] = "lend", now, prop[i], prop_bud[i]
         self.share = share
         return [self.lend_limit[i] if role[i] == "lend" else BASE + share if role[i] == "borrow" else BASE
                 for i in range(n)]
@@ -228,7 +266,7 @@ def selftest():
         t, last, changes, prev = t0, None, 0, None
         while t < t0 + seconds - 1e-9:
             last = pool.step(t, draw, slow, long, hot, capped)
-            assert sum(last) <= n * BASE, last
+            assert sum(pool.effective_budgets(last)) <= n * BASE, (last, pool.effective_budgets(last))
             assert all(MIN <= x <= MAX for x in last), last
             if prev is not None and last != prev:
                 changes += 1
@@ -236,7 +274,9 @@ def selftest():
             t += TICK
         return t, last, changes
 
-    split = [BASE + 35 if i in s0 else MIN for i in range(n)]
+    # At 75 W actual draw (<= MIN_W=100 W), each lender budgets 75 W (freeing 60 W vs 35 W), so 3 lenders (180 W)
+    # suffice to lift all 4 borrowers to MAX=180 W while the 4th quiet card (card 5) stays untouched at BASE=135 W!
+    split = [MAX if i in s0 else (MIN if i in (2, 3, 4) else BASE) for i in range(n)]
     base = [BASE] * n
     assert BASE == 135 and MIN == 100 and MAX == 180, "the self-test is written for the default settings"
 
@@ -244,31 +284,36 @@ def selftest():
     p = Pool(n)
     t, lim, ch = run(p, 0, 10, [45] * n)
     assert lim == base and ch == 0
-    # a long prefill: stage 0 on its cap, stage 1 at 75 W -> nothing before ENGAGE_S, then 170 / 100
+    # a long prefill: stage 0 on its cap, stage 1 at 75 W -> nothing before ENGAGE_S, then 180 on s0 using 3 lenders
     t, lim, ch = run(p, t, ENGAGE_S - TICK, reading(133, 75))
     assert lim == base, lim
     t, lim, ch = run(p, t, 20, reading(133, 75))
     assert lim == split and ch == 1, (lim, ch)
-    # the borrowers now sit on 170 W, the lenders burst on and off (long mean still low): no change
+    # the borrowers now sit on 180 W; lenders burst on and off -> upward budget ratchet protects pool when slow=100,
+    # while brief sub-cap bursts with long mean low do not force lender reclaim
     for _ in range(5):
-        t, lim, ch = run(p, t, 0.6, reading(168, 120), slow=reading(168, 105), long=reading(168, 88))
+        t, lim, ch = run(p, t, 0.6, reading(178, 120), slow=reading(178, 78), long=reading(178, 78))
         assert lim == split and ch == 0, (lim, ch)
-        t, lim, ch = run(p, t, 0.6, reading(168, 70), slow=reading(168, 85), long=reading(168, 88))
+        t, lim, ch = run(p, t, 0.6, reading(178, 70), slow=reading(178, 76), long=reading(178, 78))
         assert lim == split and ch == 0, (lim, ch)
-    # one lender is held back for long: it takes its power back, the borrowers share what is left (105 / 4)
-    long = reading(168, 88)
+    # one lender (card 4) is held back for long: it reclaims BASE (135 W), borrowers drop to 165 W (2x60/4=30 W),
+    # then once held & card 5 finishes ENGAGE_S, card 5 (at 80 W -> 55 W freed) steps in -> 175 W (175/4 -> 40 W)!
+    long = reading(178, 88)
     long[4] = 96
-    t, lim, ch = run(p, t, 1, reading(168, 80), long=long)
-    assert lim == [160, 160, 100, 100, 135, 100, 160, 160] and ch == 0, lim
-    # ... and it does not lend again before RELEND_S, however quiet it is; after that it does
-    t, lim, ch = run(p, t, RELEND_S - 1.5, reading(158, 80))
-    assert lim[4] == BASE and ch == 0, lim
-    t, lim, ch = run(p, t, 2, reading(158, 80))
+    t, lim, ch = run(p, t, 1, reading(178, 80), long=long)
+    assert lim[4] == BASE and lim[2] == MIN and lim[3] == MIN, lim
+    # ... card 4 does not lend again before RELEND_S, however quiet it is; card 5 (quiet at 80 W) joins after ENGAGE_S
+    t, lim, ch = run(p, t, RELEND_S - 1.5, reading(178, 80))
+    assert lim[4] == BASE and lim[5] == MIN and lim[0] == 175, lim
+    t, lim, ch = run(p, t, 2, reading(173, 75))
+    assert lim == split and ch == 1, (lim, ch)
+    # decode starts on every card while borrowers still draw 150 W (> BASE): budget ratchets borrowers 180 -> 160 W
+    # immediately when slow hits 99 W, and once lenders sit on 100 W for SLOW_AVG_S everybody returns to base
+    p = Pool(n)
+    t, lim, ch = run(p, 0, 10, reading(133, 75))
     assert lim == split, lim
-    # decode starts on every card: the lenders sit on their 100 W for SLOW_AVG_S -> everybody back to base,
-    # although their long mean is still low
     t, lim, ch = run(p, t, SLOW_AVG_S - 2 * TICK, reading(150, 99), long=reading(150, 85))
-    assert lim == split, lim
+    assert lim == [160 if i in s0 else (MIN if i in (2, 3, 4) else BASE) for i in range(n)], lim
     t, lim, ch = run(p, t, 4 * TICK, reading(150, 99), long=reading(150, 86))
     assert lim == base, lim
     # all cards hover around their cap with nobody quiet (eight-user decode): no change at all
@@ -295,7 +340,7 @@ def selftest():
     p = Pool(n)
     t, lim, ch = run(p, 0, ENGAGE_S + 2 * TICK, reading(133, 75))
     assert lim == split, lim
-    t, lim, ch = run(p, t, SLOW_AVG_S - 3 * TICK, reading(168, 75), long=reading(168, 110))
+    t, lim, ch = run(p, t, SLOW_AVG_S - 3 * TICK, reading(178, 75), long=reading(178, 110))
     assert lim == split and ch == 0, lim
     # the load ends before any card lends: a card that is no longer held back gets nothing lent to it
     p = Pool(n)
@@ -308,10 +353,17 @@ def selftest():
     assert lim == split
     t, lim, ch = run(p, t, 1, reading(60, 60))
     assert lim == base, lim
-    # one card held back, seven idle: it gets the ceiling and only two cards are lowered for it
+    # one card held back, seven idle at 50 W: 50 W actual draw frees 85 W >= 45 W needed -> only ONE card is lowered!
     p = Pool(n)
     t, lim, ch = run(p, 0, 10, [134] + [50] * 7)
-    assert lim[0] == MAX and sorted(lim[1:]) == [MIN, MIN] + [BASE] * 5, lim
+    assert lim[0] == MAX and sorted(lim[1:]) == [MIN] + [BASE] * 6, lim
+    # sub-100 W upward budget ratchet: 4 idle lenders at 45 W rise to 85 W -> budget base ratchets 45 -> 85 W,
+    # keeping sum(effective_budgets) <= n * BASE even while lenders remain below their 100 W NVML limit
+    p = Pool(n)
+    t, lim, _ = run(p, 0, 10, reading(133, 45))
+    assert sum(p.effective_budgets(lim)) <= n * BASE, p.effective_budgets(lim)
+    t, lim, _ = run(p, t, 3, reading(178, 85))
+    assert sum(p.effective_budgets(lim)) <= n * BASE, (lim, p.effective_budgets(lim))
     # one quiet card with small headroom cannot give four borrowers a share worth moving (< MIN_SHARE)
     p = Pool(n)
     t, lim, ch = run(p, 0, 10, [133, 133, 118, 125, 125, 125, 133, 133])
@@ -320,10 +372,10 @@ def selftest():
     p = Pool(n)
     hot = [True] + [False] * 7
     t, lim, ch = run(p, 0, 10, reading(133, 75), hot=hot)
-    assert lim[0] == BASE and lim[1] > BASE and sum(lim) <= n * BASE, lim
+    assert lim[0] == BASE and lim[1] > BASE and sum(p.effective_budgets(lim)) <= n * BASE, lim
     p = Pool(n)
     t, lim, ch = run(p, 0, 10, reading(133, 75))
-    t, lim, ch = run(p, t, 1, reading(168, 75), hot=hot)
+    t, lim, ch = run(p, t, 1, reading(178, 75), hot=hot)
     assert lim[0] == BASE and lim[1] > BASE, lim
     # a TP rank throttled by hardware SwPowerCap slightly below BASE - AT_LIMIT still borrows with its peers
     p = Pool(n)
@@ -345,7 +397,7 @@ def selftest():
             d = [x + rng.uniform(-10, 10) for x in level]
             lim = p.step(t, d, level, [x + rng.uniform(-8, 8) for x in level],
                          [rng.random() < 0.02 for _ in range(n)])
-            assert sum(lim) <= n * BASE and all(MIN <= x <= MAX for x in lim), lim
+            assert sum(p.effective_budgets(lim)) <= n * BASE and all(MIN <= x <= MAX for x in lim), lim
             assert all(x == MIN or x == BASE or (MIN < x < BASE and (BASE - x) % STEP == 0)
                        or (x > BASE and (x - BASE) % STEP == 0) for x in lim), lim
             t += TICK
@@ -536,7 +588,7 @@ class Telemetry:
                 pinned_cnt,
             ))
 
-    def flush(self, now, mode, limits, draw, slow, capped, hot, roles, force=False):
+    def flush(self, now, mode, limits, draw, slow, capped, hot, roles, force=False, budgets=None):
         if not force and now - self.last_write_t < TELEM_S:
             return
         self.last_write_t = now
@@ -549,6 +601,7 @@ class Telemetry:
                 pass
             self.reset(now)
         lims = [int(round(x)) for x in limits] if limits else [BASE] * self.n
+        buds = [int(round(x)) for x in budgets] if budgets else list(lims)
         shift_w = sum(max(0, x - BASE) for x in lims)
         eff_mode = "splitting" if (mode == "managing" and shift_w > 0) else mode
         surplus_w = sum(max(0.0, min(draw[i], float(lims[i])) - BASE)
@@ -565,9 +618,14 @@ class Telemetry:
         if eff_mode == "splitting":
             b_cnt = sum(1 for i in range(self.n) if roles[i] == "borrow" and lims[i] > BASE)
             l_lims = [lims[i] for i, r in enumerate(roles) if r == "lend"]
+            l_buds = [buds[i] for i, r in enumerate(roles) if r == "lend"]
             l_cnt = len(l_lims)
             l_rng = f"{min(l_lims)} W" if min(l_lims) == max(l_lims) else f"{min(l_lims)}-{max(l_lims)} W"
-            diag = f"Boosting {b_cnt} card(s) up to {max(lims)} W using {l_cnt} lender(s) @ {l_rng}"
+            if any(b < l for b, l in zip(l_buds, l_lims)):
+                b_rng = f"{min(l_buds)} W" if min(l_buds) == max(l_buds) else f"{min(l_buds)}-{max(l_buds)} W"
+                diag = f"Boosting {b_cnt} card(s) up to {max(lims)} W using {l_cnt} lender(s) @ {l_rng} (budgeted @ {b_rng} draw)"
+            else:
+                diag = f"Boosting {b_cnt} card(s) up to {max(lims)} W using {l_cnt} lender(s) @ {l_rng}"
         elif eff_mode != "managing":
             diag = f"Pool {eff_mode.replace('_', ' ')}"
         elif cap_cnt == 0:
@@ -590,6 +648,7 @@ class Telemetry:
             },
             "live": {
                 "sum_limits_w": sum(lims),
+                "sum_budget_w": sum(buds),
                 "sum_draw_w": round(sum(draw), 1),
                 "shift_w": shift_w,
                 "surplus_draw_w": round(surplus_w, 1),
@@ -624,6 +683,7 @@ class Telemetry:
                     "id": i,
                     "role": roles[i] if (roles[i] != "borrow" or lims[i] > BASE) else "capped",
                     "limit_w": lims[i],
+                    "budget_w": buds[i],
                     "delta_w": lims[i] - BASE,
                     "draw_w": round(draw[i], 1),
                     "slow_w": round(slow[i], 1),
@@ -886,13 +946,15 @@ def main():
                     if hot[i] and (draw[i] >= BASE - AT_LIMIT or capped[i] or prev_roles[i] == "borrow")
                 )
                 limits = [float(t) for t in target]
+                buds = pool.effective_budgets(target)
                 telem.note_transition(current, target, draw, pool.role, rescued, therm_blk)
-                log("limits " + " ".join(map(str, target)) + f"  (sum {sum(target)} W; draw "
+                log("limits " + " ".join(map(str, target)) + f"  (budget {sum(buds)} W, limits {sum(target)} W; draw "
                     + " ".join(f"{d:.0f}" for d in draw) + ")")
                 if all(t == BASE for t in target):
                     clear_state()
             telem.tick(now, "managing", limits, draw, slow, capped, hot, pool.role)
-            telem.flush(now, "managing", limits, draw, slow, capped, hot, pool.role, force=changed)
+            telem.flush(now, "managing", limits, draw, slow, capped, hot, pool.role, force=changed,
+                        budgets=pool.effective_budgets([int(round(x)) for x in limits]))
             quiet = all(r == "base" for r in pool.role) and max(draw) < BASE - 30
             stop.wait(IDLE_TICK if quiet else TICK)
     finally:

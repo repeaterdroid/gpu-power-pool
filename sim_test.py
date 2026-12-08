@@ -31,7 +31,10 @@ class Sim:
         self.hbm_temp = lambda t, i: 48
         self.wedged, self.refused = {}, set()
         self.logs, self.sets = [], []
+        self.base = base
         self.max_sum = sum(self.limit)
+        self.max_budget_sum = int(round(n * base))
+        self.max_draw_sum = 0.0
         self.handlers, self.stop_event = {}, None
         self.tmp = tmp or tempfile.mkdtemp(prefix="gpp-sim-")
         self.pause_file = os.path.join(self.tmp, "pause")
@@ -96,12 +99,18 @@ def fake_nv(sim):
         sim._caps(); sim.limit[i] = mw / 1000.0; sim.sets.append((sim.t, "daemon", i, mw / 1000.0))
         sim.max_sum = max(sim.max_sum, sum(sim.limit))
 
+    def _sample_power(i):
+        call(i, 0.0005)
+        w = sim.draw(i)
+        sim.max_draw_sum = max(sim.max_draw_sum, sum(sim.draw(j) for j in range(sim.n)))
+        return int(w * 1000)
+
     m.nvmlInit = lambda: None
     m.nvmlShutdown = lambda: None
     m.nvmlDeviceGetCount = lambda: sim.n
     m.nvmlDeviceGetHandleByIndex = lambda i: (call(i, 0.0005), i)[1]
     m.nvmlDeviceGetPowerManagementLimitConstraints = lambda i: [100000, 300000]
-    m.nvmlDeviceGetPowerUsage = lambda i: (call(i, 0.0005), int(sim.draw(i) * 1000))[1]
+    m.nvmlDeviceGetPowerUsage = _sample_power
     m.nvmlDeviceGetPowerManagementLimit = lambda i: (call(i, 0.0005), int(sim.limit[i] * 1000))[1]
     m.nvmlDeviceGetTemperature = lambda i, _: (call(i, 0.0005), int(sim.core_temp(sim.t, i)))[1]
     m.nvmlDeviceGetCurrentClocksThrottleReasons = lambda i: (call(i, 0.0002), 0x4 if sim.swcap(sim.t, i) else 0)[1]
@@ -138,6 +147,14 @@ def run(sim, argv=()):
                 sim.advance(step); left -= step
             return self.flag
 
+    orig_step = mod.Pool.step
+
+    def checked_step(pool_self, *a, **kw):
+        out = orig_step(pool_self, *a, **kw)
+        sim.max_budget_sum = max(sim.max_budget_sum, sum(pool_self.effective_budgets(out)))
+        return out
+
+    mod.Pool.step = checked_step
     mod.time = types.SimpleNamespace(monotonic=lambda: sim.t, strftime=lambda f: "")
     mod.threading = types.SimpleNamespace(Event=Event)
     mod.signal = types.SimpleNamespace(SIGTERM=real_signal.SIGTERM, SIGINT=real_signal.SIGINT, SIG_IGN=None,
@@ -162,7 +179,7 @@ def prefill(t0, t1, busy=S0):
     return lambda t, i: (250.0 if i in busy else 76.0) if t0 <= t < t1 else 45.0
 
 
-SPLIT = [170 if i in S0 else 100 for i in range(8)]
+SPLIT = [180 if i in S0 else 100 for i in range(8)]
 BASE = [135] * 8
 results = []
 
@@ -184,9 +201,11 @@ sim.at(15, lambda s: mid.update(l=s.lim()))
 sim.at(27.5, lambda s: mid.update(d=s.lim()))
 run(sim)
 first = min((s[0] for s in sim.daemon_sets()), default=None)
-case("prefill: split 170/100 within 3 s of its start, held", mid["l"] == SPLIT and first is not None and 6.5 <= first <= 8.0, f"first write {first}")
+case("prefill: split 180/100 (76 W draw budgets 80 W) within 3 s of start, held", mid["l"] == SPLIT and first is not None and 6.5 <= first <= 8.0, f"first write {first}")
 case("decode after it: everybody back at base within 2.5 s", mid["d"] == BASE, str(mid["d"]))
-case("... and the sum of the limits never passed 1,080 W", sim.max_sum <= 1080, str(sim.max_sum))
+case("... and budgeted & actual cluster power never passed 1,080 W",
+     sim.max_budget_sum <= 1080 and sim.max_draw_sum <= 1080 + 1e-6,
+     f"budget={sim.max_budget_sum} draw={sim.max_draw_sum:.1f}")
 case("... with 16 limit writes in all (one split, one hand-back)", len(sim.daemon_sets()) == 16, str(len(sim.daemon_sets())))
 
 # 2. both stages busy (all cards > 120 W, near cap), then eight-user decode around the cap: no writes at all
@@ -324,7 +343,10 @@ sim = Sim(t_end=60)
 sim.load = prefill(2, 60)
 sim.at(20, sigterm)
 rc = run(sim)
-case("SIGTERM during a split: base, exit 0, nothing left behind", rc == 0 and sim.lim() == BASE and not os.path.exists(sim.state_file) and sim.max_sum <= 1080, f"rc {rc} {sim.lim()}")
+case("SIGTERM during a split: base, exit 0, nothing left behind",
+     rc == 0 and sim.lim() == BASE and not os.path.exists(sim.state_file)
+     and sim.max_budget_sum <= 1080 and sim.max_draw_sum <= 1080 + 1e-6,
+     f"rc {rc} {sim.lim()}")
 
 # 13. the load moves to the other four cards
 sim = Sim(t_end=60)
@@ -332,14 +354,19 @@ sim.load = lambda t, i: (250.0 if (i in S0) == (t < 25) else 76.0) if t >= 2 els
 sim.at(24, lambda s: snap.update(m1=s.lim()))
 sim.at(40, lambda s: snap.update(m2=s.lim()))
 run(sim)
-case("load moves to the other stage: the split follows", snap["m1"] == SPLIT and snap["m2"] == [100 if i in S0 else 170 for i in range(8)] and sim.max_sum <= 1080, f"{snap['m2']} max sum {sim.max_sum}")
+case("load moves to the other stage: the split follows",
+     snap["m1"] == SPLIT and snap["m2"] == [100 if i in S0 else 180 for i in range(8)]
+     and sim.max_budget_sum <= 1080 and sim.max_draw_sum <= 1080 + 1e-6,
+     f"{snap['m2']} max budget {sim.max_budget_sum} draw {sim.max_draw_sum:.1f}")
 
 # 14. short prefills and decodes taking turns every 1-3 s for ten minutes: how many writes?
 sim = Sim(t_end=600)
 sim.load = lambda t, i: (250.0 if i in S0 else 76.0) if int(t / 2.5) % 2 == 0 else 128.0
 run(sim)
 per_min = len(sim.daemon_sets()) / 10
-case("prefill and decode alternating every 2.5 s: under 30 limit writes a minute", per_min < 30 and sim.max_sum <= 1080, f"{per_min:.0f} a minute")
+case("prefill and decode alternating every 2.5 s: under 30 limit writes a minute",
+     per_min < 30 and sim.max_budget_sum <= 1080 and sim.max_draw_sum <= 1080 + 1e-6,
+     f"{per_min:.0f} a minute")
 
 # 15. settings that cannot work are refused with exit 2
 os.environ["MIN_W"] = "140"
@@ -400,10 +427,11 @@ sim.at(25, lambda s: snap.update(p2=s.lim()))
 run(sim)
 del os.environ["BASE_W"]
 del os.environ["MAX_W"]
-case("proportional lending at BASE=160 (default BASE-15=145 W): latches 100/125/140/155 -> 190 W and reclaims",
-     snap["p1"] == [190, 190, 100, 125, 140, 155, 190, 190]
-     and snap["p2"] == [175, 175, 100, 175, 140, 160, 175, 175] and sim.max_sum <= 1280,
-     f"{snap['p1']} -> {snap['p2']} max_sum={sim.max_sum}")
+case("proportional lending at BASE=160 (card 2 @ 75 W budgets 75 W): latches 100/125/140/160 -> 195 W and reclaims",
+     snap["p1"] == [195, 195, 100, 125, 140, 160, 195, 195]
+     and snap["p2"] == [180, 180, 100, 180, 140, 160, 180, 180]
+     and sim.max_budget_sum <= 1280 and sim.max_draw_sum <= 1280 + 1e-6,
+     f"{snap['p1']} -> {snap['p2']} max_budget={sim.max_budget_sum} max_draw={sim.max_draw_sum:.1f}")
 
 # 20. LEND_BELOW_W tracks BASE_W - 15 dynamically (165 W at BASE_W=180) and stays decoupled from RELEASE_W
 os.environ["BASE_W"] = "180"
@@ -419,8 +447,63 @@ del os.environ["MAX_W"]
 del os.environ["RELEASE_W"]
 case("LEND_BELOW_W defaults dynamically to BASE_W - 15 (165 W at BASE=180, independent of RELEASE_W)",
      snap["tm20"]["config"]["lend_below_w"] == 165.0
-     and snap["p20"] == [185, 185, 175, 175, 175, 175, 185, 185] and sim.max_sum <= 1440,
+     and snap["p20"] == [185, 185, 175, 175, 175, 175, 185, 185] and sim.max_budget_sum <= 1440,
      f"lend_below_w={snap['tm20']['config']['lend_below_w']} lim={snap['p20']}")
+
+# 21. Sub-100 W actual-draw budgeting (BASE=160, MIN=100, MAX=300): 4 idle cards at ~43 W (with jitter) budget 45 W
+#     to boost 4 active cards to 275 W (+115 W/card vs +60 W), then ratchet down to 235 W if idle draw rises to 82 W
+os.environ["BASE_W"] = "160"
+os.environ["MIN_W"] = "100"
+os.environ["MAX_W"] = "300"
+sim = Sim(base=160.0, t_end=30)
+rdir21 = os.path.dirname(sim.state_file)
+sim.load = lambda t, i: (
+    (300.0 if i in S0 else (82.0 if t >= 18 else 42.0 + 2.4 * ((i + int(t * 7)) % 2)))
+    if t >= 2 else 43.0
+)
+sim.at(10, lambda s: snap.update(w10=len(s.daemon_sets())))
+sim.at(17, lambda s: snap.update(
+    p21a=s.lim(), w17=len(s.daemon_sets()),
+    tm21a=json.loads(open(os.path.join(rdir21, "telemetry.json")).read()),
+))
+sim.at(26, lambda s: snap.update(
+    p21b=s.lim(), draw26=sum(s.draw(j) for j in range(s.n)),
+    tm21b=json.loads(open(os.path.join(rdir21, "telemetry.json")).read()),
+))
+run(sim)
+del os.environ["BASE_W"]
+del os.environ["MIN_W"]
+del os.environ["MAX_W"]
+case("sub-100 W actual-draw budgeting (43 W -> 45 W base): boosts 4 borrowers to 275 W with 0 jitter writes",
+     snap["p21a"] == [275 if i in S0 else 100 for i in range(8)]
+     and snap["w17"] == snap["w10"]
+     and snap["tm21a"]["live"]["sum_budget_w"] == 1280,
+     f"lim={snap['p21a']} writes_10_17={snap['w17'] - snap['w10']} budget={snap['tm21a']['live']['sum_budget_w']}")
+case("... and ratchets borrowers down to 235 W when sub-100 W lenders rise to 82 W (budget <= 1,280 W)",
+     snap["p21b"] == [235 if i in S0 else 100 for i in range(8)]
+     and snap["tm21b"]["live"]["sum_budget_w"] == 1280
+     and snap["draw26"] <= 1280 + 1e-6 and sim.max_budget_sum <= 1280,
+     f"lim={snap['p21b']} budget={snap['tm21b']['live']['sum_budget_w']} draw26={snap['draw26']:.1f}")
+
+# 22. Sub-100 W sparse lender selection (BASE=160, MIN=100, MAX=300): 2 borrowers hit 300 W using only 3 idle (43 W)
+#     lenders (3 x 115 W = 345 W >= 280 W needed), leaving the other 3 idle cards untouched at 160 W
+os.environ["BASE_W"] = "160"
+os.environ["MIN_W"] = "100"
+os.environ["MAX_W"] = "300"
+sim = Sim(base=160.0, t_end=16)
+rdir22 = os.path.dirname(sim.state_file)
+sim.load = lambda t, i: (320.0 if i in (0, 1) else 43.0) if t >= 2 else 43.0
+sim.at(12, lambda s: snap.update(
+    p22=s.lim(), tm22=json.loads(open(os.path.join(rdir22, "telemetry.json")).read()),
+))
+run(sim)
+del os.environ["BASE_W"]
+del os.environ["MIN_W"]
+del os.environ["MAX_W"]
+case("sub-100 W sparse selection: 2 borrowers reach 300 W lowering only 3 of 6 idle (43 W) cards",
+     snap["p22"] == [300, 300, 100, 100, 100, 160, 160, 160]
+     and snap["tm22"]["live"]["sum_budget_w"] == 1215 and sim.max_budget_sum <= 1280,
+     f"lim={snap['p22']} sum_budget={snap['tm22']['live']['sum_budget_w']}")
 
 print(f"{sum(results)} of {len(results)} passed")
 sys.exit(0 if all(results) else 1)
